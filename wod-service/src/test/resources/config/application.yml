@@ -1,0 +1,11 @@
+# Test overrides. Spring Boot loads classpath:/config/application.yml on top of classpath:/application.yml,
+# so only the values that differ from production are declared here.
+spring:
+  datasource:
+    url: jdbc:h2:mem:wodtracker_wods;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1
+    username: sa
+    password: ""
+
+app:
+  jwt:
+    secret: test-only-secret-0123456789abcdef0123456789abcdef

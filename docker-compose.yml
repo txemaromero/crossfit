@@ -1,0 +1,147 @@
+# crossfit - full stack with the images published in GitHub Container Registry.
+#   cp .env.example .env
+#   docker compose up -d                                                    # images from GHCR
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build -d   # images built locally
+# Services: frontend (http://localhost:8080), Adminer (:8090) and Mailpit (:8025). The databases and the
+# microservices are only reachable inside the "wodtracker" network.
+name: wodtracker
+
+services:
+  postgres-users:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${USERS_DB_NAME:-wodtracker_users}
+      POSTGRES_USER: ${USERS_DB_USER:-wodtracker_users}
+      POSTGRES_PASSWORD: ${USERS_DB_PASSWORD:?Define USERS_DB_PASSWORD en .env (cp .env.example .env)}
+    volumes:
+      - postgres-users-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - wodtracker
+
+  postgres-wods:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${WODS_DB_NAME:-wodtracker_wods}
+      POSTGRES_USER: ${WODS_DB_USER:-wodtracker_wods}
+      POSTGRES_PASSWORD: ${WODS_DB_PASSWORD:?Define WODS_DB_PASSWORD en .env (cp .env.example .env)}
+    volumes:
+      - postgres-wods-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - wodtracker
+
+  user-service:
+    image: ghcr.io/${GHCR_OWNER:-wodtracker}/wodtracker-user-service:${TAG:-latest}
+    restart: unless-stopped
+    environment:
+      DB_URL: jdbc:postgresql://postgres-users:5432/${USERS_DB_NAME:-wodtracker_users}
+      DB_USERNAME: ${USERS_DB_USER:-wodtracker_users}
+      DB_PASSWORD: ${USERS_DB_PASSWORD:?Define USERS_DB_PASSWORD en .env (cp .env.example .env)}
+      JWT_SECRET: ${JWT_SECRET:?Define JWT_SECRET en .env (cp .env.example .env)}
+      JWT_EXPIRATION_MINUTES: ${JWT_EXPIRATION_MINUTES:-480}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?Define ADMIN_EMAIL en .env (cp .env.example .env)}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Define ADMIN_PASSWORD en .env (cp .env.example .env)}
+      ADMIN_NAME: ${ADMIN_NAME:-Administrador}
+      SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Europe/Madrid}
+      MAIL_HOST: ${MAIL_HOST:-mailpit}
+      MAIL_PORT: ${MAIL_PORT:-1025}
+      MAIL_FROM: ${MAIL_FROM:-no-reply@crossfit.local}
+      # Base of the links in the e-mails (verification link).
+      APP_PUBLIC_URL: ${APP_PUBLIC_URL:-http://localhost:${FRONTEND_PORT:-8080}}
+      VERIFICATION_EXPIRATION_HOURS: ${VERIFICATION_EXPIRATION_HOURS:-24}
+      WOD_SERVICE_URL: http://wod-service:8082
+      DEMO_USER_EMAIL: ${DEMO_USER_EMAIL:-atleta@crossfit.local}
+      DEMO_USER_PASSWORD: ${DEMO_USER_PASSWORD:-}
+      DEMO_USER_NAME: ${DEMO_USER_NAME:-Atleta Demo}
+      DEMO_USER_ID: ${DEMO_USER_ID:-2}
+    depends_on:
+      postgres-users:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+    networks:
+      - wodtracker
+
+  wod-service:
+    image: ghcr.io/${GHCR_OWNER:-wodtracker}/wodtracker-wod-service:${TAG:-latest}
+    restart: unless-stopped
+    environment:
+      DB_URL: jdbc:postgresql://postgres-wods:5432/${WODS_DB_NAME:-wodtracker_wods}
+      DB_USERNAME: ${WODS_DB_USER:-wodtracker_wods}
+      DB_PASSWORD: ${WODS_DB_PASSWORD:?Define WODS_DB_PASSWORD en .env (cp .env.example .env)}
+      JWT_SECRET: ${JWT_SECRET:?Define JWT_SECRET en .env (cp .env.example .env)}
+      SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Europe/Madrid}
+      DEMO_USER_ID: ${DEMO_USER_ID:-2}
+    depends_on:
+      postgres-wods:
+        condition: service_healthy
+    networks:
+      - wodtracker
+
+  frontend:
+    image: ghcr.io/${GHCR_OWNER:-wodtracker}/wodtracker-frontend:${TAG:-latest}
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-8080}:8080"
+    depends_on:
+      user-service:
+        condition: service_healthy
+      wod-service:
+        condition: service_healthy
+    networks:
+      - wodtracker
+
+  adminer:
+    image: adminer:latest
+    restart: unless-stopped
+    environment:
+      ADMINER_DEFAULT_SERVER: postgres-users
+    ports:
+      - "${ADMINER_PORT:-8090}:8080"
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://localhost:8080/') === false ? 1 : 0);"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      postgres-users:
+        condition: service_healthy
+      postgres-wods:
+        condition: service_healthy
+    networks:
+      - wodtracker
+
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    ports:
+      - "${MAILPIT_UI_PORT:-8025}:8025"
+      - "${MAILPIT_SMTP_PORT:-1025}:1025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - wodtracker
+
+volumes:
+  postgres-users-data:
+  postgres-wods-data:
+
+networks:
+  wodtracker:
+    name: wodtracker

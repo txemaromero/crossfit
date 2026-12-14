@@ -1,0 +1,24 @@
+# Optional: SonarQube Community for local analysis (http://localhost:9000, admin/admin the first time).
+#   docker compose -f docker-compose.sonar.yml up -d
+# Then create a token and run, for example:
+#   (cd user-service && ./mvnw verify sonar:sonar -Dsonar.host.url=http://localhost:9000 -Dsonar.token=<token>)
+# Uses the embedded database, which is fine for evaluation but not for a permanent server.
+name: wodtracker-sonar
+
+services:
+  sonarqube:
+    image: sonarqube:community
+    restart: unless-stopped
+    environment:
+      SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: "true"
+    ports:
+      - "${SONAR_PORT:-9000}:9000"
+    volumes:
+      - sonarqube-data:/opt/sonarqube/data
+      - sonarqube-extensions:/opt/sonarqube/extensions
+      - sonarqube-logs:/opt/sonarqube/logs
+
+volumes:
+  sonarqube-data:
+  sonarqube-extensions:
+  sonarqube-logs:

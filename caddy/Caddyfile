@@ -1,0 +1,23 @@
+# crossfit - HTTPS in front of the stack (docker-compose.https.yml). Settings from .env:
+#   SITE_ADDRESS  public domain (certificate from Let's Encrypt) or name / IP of the local network, without port
+#   CADDY_TLS     "internal" (certificate from Caddy's own CA, to be installed on the phones) or, for a public
+#                 domain, the e-mail of the ACME account
+#   HTTP_PORT, HTTPS_PORT  ports Caddy listens on, the same ones published on the host
+#
+# The HTTPS port goes in the site address and not in the https_port option: Caddy takes https_port as the port that
+# clients reach as the standard 443 and leaves it out of the redirection from HTTP. With the port in the address, the
+# redirection keeps it whenever it is not 443 (https://localhost:8443/...).
+{
+	http_port {$HTTP_PORT:80}
+	servers {
+		# Only TCP is published: no HTTP/3 (UDP).
+		protocols h1 h2
+	}
+}
+
+{$SITE_ADDRESS:localhost}:{$HTTPS_PORT:443} {
+	tls {$CADDY_TLS:internal}
+	# Caddy keeps the Host of the browser and sets X-Forwarded-Proto: https, so the services compute the same
+	# origin as the browser (see frontend/nginx/default.conf.template).
+	reverse_proxy frontend:8080
+}

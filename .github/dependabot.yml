@@ -1,0 +1,56 @@
+# Weekly dependency updates. Minor and patch versions arrive grouped in one pull request per ecosystem (and
+# directory); every pull request goes through ci.yml, e2e included, before it can be merged.
+# Docker base images are not listed: their tags float within a fixed major (node:22-alpine, eclipse-temurin:17-jre,
+# postgres:16-alpine...), so every build already gets the patched image, and a new major is a deliberate decision.
+version: 2
+
+updates:
+  - package-ecosystem: maven
+    directories:
+      - /user-service
+      - /wod-service
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Madrid
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      maven-minor-patch:
+        update-types: [minor, patch]
+    ignore:
+      # Spring Boot 4 (and springdoc 3, which requires it) is a migration of its own, not a routine update.
+      - dependency-name: org.springframework.boot:spring-boot-starter-parent
+        update-types: [version-update:semver-major]
+      - dependency-name: org.springdoc:*
+        update-types: [version-update:semver-major]
+
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Madrid
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      npm-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Madrid
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      github-actions:
+        patterns: ["*"]

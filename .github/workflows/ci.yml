@@ -1,0 +1,287 @@
+name: CI
+
+# Every branch and pull request is verified here. main and v* tags are verified by docker-publish.yml, which calls
+# this workflow before publishing the images, so each commit runs the pipeline once. Dependabot branches only get
+# their pull_request run.
+on:
+  push:
+    branches-ignore: [main, 'dependabot/**']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  backend:
+    name: ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [user-service, wod-service]
+    defaults:
+      run:
+        working-directory: ${{ matrix.service }}
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: ${{ matrix.service }}/pom.xml
+
+      - name: Build, test and check coverage (JaCoCo >= 70 % of lines)
+        run: bash ./mvnw -B verify
+
+      - name: Upload JaCoCo report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jacoco-${{ matrix.service }}
+          path: ${{ matrix.service }}/target/site/jacoco/
+          if-no-files-found: ignore
+
+      - name: SonarQube analysis and quality gate
+        if: ${{ env.SONAR_TOKEN != '' && env.SONAR_HOST_URL != '' }}
+        run: >-
+          bash ./mvnw -B org.sonarsource.scanner.maven:sonar-maven-plugin:sonar
+          -Dsonar.host.url="$SONAR_HOST_URL" -Dsonar.token="$SONAR_TOKEN"
+
+  frontend:
+    name: frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Test with coverage
+        run: npm run test -- --coverage
+
+      - name: Build
+        run: npm run build
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-frontend
+          path: frontend/coverage/
+          if-no-files-found: ignore
+
+      - name: SonarQube analysis and quality gate
+        if: ${{ env.SONAR_TOKEN != '' && env.SONAR_HOST_URL != '' }}
+        uses: SonarSource/sonarqube-scan-action@v8
+        with:
+          projectBaseDir: frontend
+
+  # The whole stack as docker compose starts it, with the images built from this commit: smoke test through Nginx
+  # (e-mail verification with the link received in Mailpit), Swagger UI behind its prefix and Adminer. It runs after the unit tests and, through
+  # docker-publish.yml, it also gates the publication of the images.
+  e2e:
+    name: e2e (docker compose)
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      COMPOSE_FILE: docker-compose.yml:docker-compose.dev.yml
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Environment (development values of .env.example)
+        run: cp .env.example .env
+
+      - name: Build the images and start the stack (waits until every container is healthy)
+        run: docker compose up --build --wait --wait-timeout 300
+
+      - name: Smoke test through Nginx, e-mail verification included
+        env:
+          MAILPIT_URL: http://localhost:8025
+        run: scripts/smoke-test.sh
+
+      - name: Swagger UI behind Nginx and Adminer
+        run: |
+          for service in user-service wod-service; do
+            base="http://localhost:8080/swagger/$service"
+            curl -fsS "$base/v3/api-docs" \
+              | jq -e '.openapi and .servers[0].url == "/" and (.paths | length > 0)' > /dev/null
+            curl -fsS "$base/v3/api-docs/swagger-config" \
+              | jq -e --arg url "/swagger/$service/v3/api-docs" '.url == $url' > /dev/null
+            ui=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$base/swagger-ui.html")
+            [[ "$ui" == "$base/swagger-ui/index.html"* ]] || { echo "::error::Swagger UI de $service: $ui"; exit 1; }
+            echo "Swagger UI de $service en $ui"
+          done
+          curl -fsS -o /dev/null http://localhost:8090/
+          echo "Adminer responde en http://localhost:8090/"
+
+      - name: Security headers (CSP on every response, HSTS only over HTTPS)
+        run: |
+          header() {  # URL, header name, extra curl arguments...
+            curl -sS -o /dev/null -D - "${@:3}" "$1" | tr -d '\r' | grep -i "^$2:" | cut -d' ' -f2- || true
+          }
+          spa=$(header http://localhost:8080/login content-security-policy)
+          swagger=$(header http://localhost:8080/swagger/user-service/swagger-ui/index.html content-security-policy)
+          [[ "$spa" == *"script-src 'self';"* && "$spa" == *"style-src 'self';"* ]] \
+            || { echo "::error::CSP de la SPA: $spa"; exit 1; }
+          [[ "$swagger" == *"script-src 'self';"* && "$swagger" == *"style-src 'self' 'unsafe-inline';"* ]] \
+            || { echo "::error::CSP de Swagger UI: $swagger"; exit 1; }
+          [[ -n "$(header http://localhost:8080/api/wods/today content-security-policy)" ]] \
+            || { echo "::error::Las respuestas de la API no llevan CSP"; exit 1; }
+          [[ -z "$(header http://localhost:8080/ strict-transport-security)" ]] \
+            || { echo "::error::HSTS enviado por HTTP"; exit 1; }
+          [[ "$(header http://localhost:8080/ strict-transport-security -H 'X-Forwarded-Proto: https')" == "max-age=31536000" ]] \
+            || { echo "::error::Falta HSTS detrás de un proxy HTTPS"; exit 1; }
+          echo "CSP de la SPA: $spa"
+          echo "CSP de Swagger UI: $swagger"
+          echo "HSTS solo detrás de HTTPS"
+
+      - name: SPA and Swagger UI render in Chrome without CSP violations
+        run: |
+          render() {  # URL, text that only appears once the JavaScript of the page has run
+            google-chrome --headless=new --no-sandbox --disable-gpu --no-first-run --user-data-dir="$(mktemp -d)" \
+              --virtual-time-budget=15000 --enable-logging=stderr --v=0 --dump-dom "$1" > page.html 2> chrome.log
+            if grep 'Content Security Policy' chrome.log; then echo "::error::Violación de la CSP en $1"; exit 1; fi
+            grep -qF "$2" page.html || { echo "::error::$1 no se ha renderizado"; exit 1; }
+            echo "$1 se renderiza sin violaciones de la CSP"
+          }
+          render http://localhost:8080/login 'Iniciar sesión'
+          render http://localhost:8080/swagger/user-service/swagger-ui/index.html 'opblock-summary-path'
+          render http://localhost:8080/swagger/wod-service/swagger-ui/index.html 'opblock-summary-path'
+
+      - name: Set up Node.js 22 (PWA check and Playwright)
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # Both phases share the Chrome profile, where the service worker and its cache are kept.
+      - name: PWA online (the service worker caches the SPA)
+        env:
+          CHROME_BIN: google-chrome
+          PWA_PROFILE_DIR: ${{ runner.temp }}/pwa-profile
+        run: |
+          [[ "$(curl -sS -o /dev/null -D - http://localhost:8080/sw.js | tr -d '\r' | grep -i '^cache-control:')" == *no-cache* ]] \
+            || { echo "::error::/sw.js no lleva Cache-Control: no-cache"; exit 1; }
+          node scripts/pwa-offline-check.mjs online
+
+      - name: PWA offline (the timer runs with the frontend stopped)
+        env:
+          CHROME_BIN: google-chrome
+          PWA_PROFILE_DIR: ${{ runner.temp }}/pwa-profile
+        run: |
+          docker compose stop frontend
+          node scripts/pwa-offline-check.mjs offline
+          docker compose up --no-build --wait --wait-timeout 120 frontend
+
+      - name: HTTPS with Caddy in front (docker-compose.https.yml, internal CA)
+        env:
+          COMPOSE_FILE: docker-compose.yml:docker-compose.dev.yml:docker-compose.https.yml
+          HTTP_PORT: '8880'
+          HTTPS_PORT: '8443'
+        run: |
+          docker compose up --no-build --wait --wait-timeout 120 caddy || { docker compose logs caddy; exit 1; }
+          base=https://localhost:8443
+          # Trust the root of Caddy's CA explicitly, as a phone does once it is installed.
+          for _ in {1..20}; do
+            docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt caddy-root.crt 2> /dev/null && break
+            sleep 1
+          done
+          tls=(--cacert caddy-root.crt)
+          headers=$(curl -fsS "${tls[@]}" -o /dev/null -D - "$base/login" | tr -d '\r')
+          grep -qi '^strict-transport-security: max-age=31536000' <<< "$headers" \
+            || { echo "::error::Falta HSTS por HTTPS"; docker compose logs caddy; exit 1; }
+          redirect=$(curl -sS -o /dev/null -w '%{redirect_url}' http://localhost:8880/timer)
+          [[ "$redirect" == "$base/timer" ]] || { echo "::error::HTTP no redirige a HTTPS: $redirect"; exit 1; }
+          credentials=$(jq -nc --arg e "$(grep '^ADMIN_EMAIL=' .env | cut -d= -f2-)" \
+            --arg p "$(grep '^ADMIN_PASSWORD=' .env | cut -d= -f2-)" '{email: $e, password: $p}')
+          status=$(curl -sS "${tls[@]}" -o /dev/null -w '%{http_code}' -H "Origin: $base" \
+            -H 'Content-Type: application/json' --data "$credentials" "$base/api/auth/login")
+          [[ "$status" == 200 ]] || { echo "::error::Login del navegador por HTTPS: $status"; exit 1; }
+          echo "Caddy sirve $base con su CA interna, envía HSTS, redirige desde HTTP y el login con Origin https funciona"
+
+      # The athlete's and the administrator's flows in the SPA, through Nginx, with the runner's Chrome.
+      - name: Install the frontend dependencies (Playwright)
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: UI flows in Chrome with Playwright
+        working-directory: frontend
+        env:
+          BASE_URL: http://localhost:8080
+          MAILPIT_URL: http://localhost:8025
+        run: npm run test:e2e
+
+      - name: Upload the Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: |
+            frontend/playwright-report/
+            frontend/test-results/
+          if-no-files-found: ignore
+
+      # Last check: it uses up the sign-in quota of the runner's IP.
+      - name: Rate limit of sign-in and sign-up (429 as a ProblemDetail)
+        run: |
+          login() {
+            curl -sS -H 'Content-Type: application/json' --data '{"email":"nadie@example.com","password":"incorrecta"}' \
+              "$@" http://localhost:8080/api/auth/login
+          }
+          codes=""
+          for _ in {1..30}; do codes+="$(login -o last.json -w '%{http_code}') "; done
+          echo "Respuestas: $codes"
+          [[ "$codes" == 401* && "$codes" == *429* ]] || { echo "::error::Se esperaban 401 y después 429"; exit 1; }
+          jq -e '.status == 429 and .title == "Demasiadas peticiones" and (.detail | length > 0)' last.json
+          headers=$(login -o /dev/null -D - | tr -d '\r')
+          grep -qi '^retry-after: 60$' <<< "$headers"
+          echo "El login se limita con 429 (ProblemDetail y Retry-After)"
+
+      - name: Containers and logs
+        if: failure()
+        run: |
+          docker compose ps --all
+          docker compose logs --no-color --timestamps
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down --volumes --remove-orphans

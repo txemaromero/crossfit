@@ -1,0 +1,13 @@
+# Development override: builds the three images from the sources instead of pulling them from GHCR.
+#   cp .env.example .env
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build -d
+services:
+  user-service:
+    build:
+      context: ./user-service
+  wod-service:
+    build:
+      context: ./wod-service
+  frontend:
+    build:
+      context: ./frontend

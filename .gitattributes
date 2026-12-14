@@ -1,0 +1,10 @@
+* text=auto eol=lf
+# Windows scripts are stored as they are, with CRLF: the Maven Wrapper ships them that way and Dependabot
+# commits them so when it updates the wrapper.
+*.cmd -text
+*.bat -text
+*.png binary
+*.jpg binary
+*.pdf binary
+*.jar binary
+*.webp binary
